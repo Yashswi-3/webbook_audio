@@ -61,6 +61,11 @@ try:
 except ImportError:
     feedparser = None
 
+try:
+    import pymupdf      # PDF, EPUB, MOBI/AZW3, FB2, XPS, CBZ - one library
+except ImportError:
+    pymupdf = None
+
 
 # ----------------------------------------------------------------------------
 # Configuration
@@ -2335,18 +2340,210 @@ def fetch_crawl(url, max_pages, on_status, on_page, on_chapter=None):
 # ----------------------------------------------------------------------------
 
 def fetch_uploaded_text(raw_text, source_name, on_page, on_chapter=None):
-    text = clean_text(raw_text)
-    if not text:
-        raise SourceError("The uploaded file has no readable text.")
-    on_page({"page": 1, "url": source_name, "title": source_name,
-             "words": len(text.split()), "ok": True, "note": "Uploaded file"})
+    return emit_sections([(None, raw_text)], source_name, on_page, on_chapter)
+
+
+def emit_sections(sections, source_name, on_page, on_chapter=None):
+    """[(title or None, text)] -> chapters, emitted in reading order."""
     chapters = []
-    _add_chapter(chapters,
-                 {"page": 1, "url": source_name, "title": source_name,
-                  "text": text, "chapter_num": None},
-                 on_chapter)
+    for title, raw in sections:
+        text = clean_text(raw)
+        if not text:
+            continue
+        n = len(chapters) + 1
+        title = title or source_name
+        on_page({"page": n, "url": source_name, "title": title,
+                 "words": len(text.split()), "ok": True, "note": "Uploaded file"})
+        _add_chapter(chapters,
+                     {"page": n, "url": source_name, "title": title,
+                      "text": text, "chapter_num": None},
+                     on_chapter)
+    if not chapters:
+        raise SourceError("The uploaded file has no readable text.")
     return {"chapters": chapters,
             "book_title": os.path.splitext(source_name)[0]}
+
+
+# MuPDF opens these natively. The rest are plain text, a zip of XML
+# (docx/odt), or need Calibre / LibreOffice on the server.
+_MUPDF_EXTENSIONS = (".pdf", ".epub", ".mobi", ".azw", ".azw3", ".fb2",
+                     ".fbz", ".xps", ".oxps", ".cbz")
+_ZIP_XML = {".docx": ("word/document.xml", r"</w:p>"),
+            ".odt": ("content.xml", r"</text:(?:p|h)>")}
+_CONVERTER_EXTENSIONS = (".doc", ".rtf", ".lit", ".pdb", ".prc", ".chm", ".djvu")
+_TEXT_EXTENSIONS = (".txt", ".md", ".markdown", ".html", ".htm", ".xhtml")
+BOOK_EXTENSIONS = (_TEXT_EXTENSIONS + _MUPDF_EXTENSIONS + tuple(_ZIP_XML)
+                   + _CONVERTER_EXTENSIONS)
+
+_TERMINAL_PUNCT_RE = re.compile(r"[.!?:;,\u2026\"'\u201d\u2019)\]\u2014\u2013-]$")
+_PAGE_NUMBER_RE = re.compile(
+    r"^(page\s*)?(\d{1,4}|[ivxlcdm]{1,7})(\s*(of|/)\s*\d+)?$", re.IGNORECASE)
+
+
+def _end_headings(paras):
+    """
+    A heading has no full stop, so the narrator ran "Chapter 3 The Storm"
+    straight into the first sentence. Short unpunctuated lines followed by a
+    capitalised one get a period, which is a pause. Only for paragraph-
+    structured formats - hard-wrapped .txt lines would get false stops.
+    """
+    out = []
+    for i, p in enumerate(paras):
+        nxt = paras[i + 1] if i + 1 < len(paras) else ""
+        if (0 < len(p.split()) <= 10 and not _TERMINAL_PUNCT_RE.search(p)
+                and nxt[:1].isupper()):
+            p += "."
+        out.append(p)
+    return out
+
+
+def _decode(data):
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", errors="replace")
+
+
+def _strip_running_lines(pages):
+    """
+    Drop page numbers and running headers/footers from a printed layout.
+
+    Only the first/last two paragraphs of a page are candidates. One that
+    recurs there across the book (digits ignored, so "Page 12" == "Page 13")
+    is a header, not prose.
+    """
+    def key(p):
+        return re.sub(r"\d+", "#", p.lower())
+
+    def edges(paras):
+        return set(paras[:2] + paras[-2:])
+
+    seen = {}
+    for paras in pages:
+        for k in {key(p) for p in edges(paras)}:
+            seen[k] = seen.get(k, 0) + 1
+    # ponytail: exact-repeat heuristic; a header that changes wording every
+    # page survives. Position-based (top/bottom margin) detection if it shows.
+    floor = max(3, len(pages) * 0.04)
+    running = {k for k, n in seen.items() if n >= floor}
+    out = []
+    for paras in pages:
+        edge = edges(paras)
+        out.append([p for p in paras if not (
+            p in edge and (key(p) in running or _PAGE_NUMBER_RE.match(p)))])
+    return out
+
+
+def _mupdf_sections(path):
+    if pymupdf is None:
+        raise SourceError("Reading PDF/EPUB/MOBI needs PyMuPDF on the server: "
+                          "pip install pymupdf")
+    try:
+        doc = pymupdf.open(path)
+    except Exception as e:
+        raise SourceError(f"Could not open this file: {e}")
+    with doc:
+        flags = pymupdf.TEXT_DEHYPHENATE | pymupdf.TEXT_MEDIABOX_CLIP
+        # Blocks are paragraphs; their inner line breaks are layout, not text.
+        pages = [[" ".join(b[4].split())
+                  for b in page.get_text("blocks", flags=flags)
+                  if b[6] == 0 and b[4].strip()]
+                 for page in doc]
+        if not doc.is_reflowable:
+            pages = _strip_running_lines(pages)
+        toc = [(lvl, title.strip(), pg - 1) for lvl, title, pg in doc.get_toc()
+               if pg >= 1 and title.strip()]
+
+    if not any(pages):
+        raise SourceError("This file has no text layer - it looks like scanned "
+                          "page images. Run it through OCR first (e.g. "
+                          "ocrmypdf), then upload the result.")
+
+    # Chapters from the top level of the book's own table of contents.
+    top = min((lvl for lvl, _, _ in toc), default=None)
+    bounds = []
+    for _, title, start in sorted((t for t in toc if t[0] == top),
+                                  key=lambda t: t[2]):
+        if not bounds or start > bounds[-1][1]:
+            bounds.append((title, start))
+    if not bounds or bounds[0][1] > 0:
+        bounds.insert(0, ("Front matter" if bounds else None, 0))
+
+    sections = []
+    for i, (title, start) in enumerate(bounds):
+        end = bounds[i + 1][1] if i + 1 < len(bounds) else len(pages)
+        paras = [p for page in pages[start:end] for p in page]
+        sections.append((title, "\n".join(_end_headings(paras))))
+    return sections
+
+
+def _zip_xml_text(path, member, para_end):
+    """docx/odt are zipped XML: paragraph ends become newlines, tags go."""
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as zf:
+            xml = zf.read(member).decode("utf-8", errors="replace")
+    except (zipfile.BadZipFile, KeyError) as e:
+        raise SourceError(f"Could not read this document: {e}")
+    # Field codes (TOC, page refs) and tracked deletions are not prose.
+    xml = re.sub(r"<w:(instrText|delText)\b[^>]*>.*?</w:\1>", "", xml,
+                 flags=re.DOTALL)
+    xml = re.sub(para_end, "\n", xml)
+    xml = re.sub(r"<(w:tab|text:tab|text:s)\b[^>]*/>", " ", xml)
+    text = _html.unescape(re.sub(r"<[^>]+>", "", xml))
+    return "\n".join(_end_headings([ln.strip() for ln in text.splitlines()
+                                    if ln.strip()]))
+
+
+def _convert_to_text(path):
+    """The formats MuPDF can't open: Calibre, else LibreOffice, to plain text."""
+    ext = os.path.splitext(path)[1].lower()
+    out_dir = tempfile.mkdtemp(prefix="wba_conv_")
+    commands = []
+    if shutil.which("ebook-convert") and ext != ".doc":     # Calibre has no .doc
+        commands.append(["ebook-convert", path, os.path.join(out_dir, "book.txt")])
+    if shutil.which("soffice"):
+        commands.append(["soffice", "--headless", "--convert-to", "txt:Text",
+                         "--outdir", out_dir, path])
+    try:
+        if not commands:
+            raise SourceError(f"Reading {ext} files needs Calibre (ebook-convert) "
+                              "or LibreOffice (soffice) installed on the server. "
+                              "Or save it as .docx, .epub or .pdf and upload that.")
+        for cmd in commands:
+            subprocess.run(cmd, capture_output=True, timeout=600)
+            found = _glob.glob(os.path.join(out_dir, "*.txt"))
+            if found:
+                with open(found[0], "rb") as f:
+                    return _decode(f.read())
+        raise SourceError(f"Could not convert this {ext} file to text.")
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
+
+
+def read_book_file(path):
+    """[(title or None, text)] in reading order, for any BOOK_EXTENSIONS file."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in _MUPDF_EXTENSIONS:
+        return _mupdf_sections(path)
+    if ext in _ZIP_XML:
+        return [(None, _zip_xml_text(path, *_ZIP_XML[ext]))]
+    if ext in _CONVERTER_EXTENSIONS:
+        return [(None, _convert_to_text(path))]
+    if ext not in _TEXT_EXTENSIONS:
+        raise SourceError(f"Unsupported file type: {ext or 'no extension'}")
+    with open(path, "rb") as f:
+        raw = _decode(f.read())
+    if ext in (".md", ".markdown"):
+        return [(None, markdown_to_speech_text(raw))]
+    if ext in (".html", ".htm", ".xhtml"):
+        soup = BeautifulSoup(raw, "html.parser")
+        for tag in soup(["script", "style", "head"]):
+            tag.decompose()
+        lines = [ln.strip() for ln in soup.get_text("\n").splitlines()
+                 if ln.strip()]
+        return [(None, "\n".join(_end_headings(lines)))]
+    return [(None, raw)]
 
 
 # ----------------------------------------------------------------------------

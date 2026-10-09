@@ -741,7 +741,7 @@ def _run_fake_streaming_pipeline(handler, fake_tts, max_concurrent=2):
     merged_parts = []
     original_output = webapp.OUTPUT_FOLDER
     original_merge = webapp._merge_via_ffmpeg_concat
-    original_fallback = webapp._merge_via_pydub
+    original_fallback = webapp._merge_via_byte_concat
     original_state = dict(webapp.job_state)
     missing = object()
     original_factory = getattr(webapp, "STREAMING_TTS_FACTORY", missing)
@@ -761,7 +761,7 @@ def _run_fake_streaming_pipeline(handler, fake_tts, max_concurrent=2):
     webapp.OUTPUT_FOLDER = folder
     webapp.STREAMING_TTS_FACTORY = factory
     webapp._merge_via_ffmpeg_concat = fake_merge
-    webapp._merge_via_pydub = lambda paths, final_path: fake_merge(paths, final_path)
+    webapp._merge_via_byte_concat = lambda paths, final_path: fake_merge(paths, final_path)
     sources.HANDLERS["fake"] = handler
     sources.SOURCE_LABELS["fake"] = "fake source"
     webapp.reset_job_state(1, source="fake")
@@ -779,13 +779,14 @@ def _run_fake_streaming_pipeline(handler, fake_tts, max_concurrent=2):
             "part_files": glob.glob(os.path.join(folder, "part*.mp3")),
             "txt_exists": os.path.exists(os.path.join(folder, "book.txt")),
             "mp3_exists": os.path.exists(os.path.join(folder, "book.mp3")),
+            "published": os.path.exists(os.path.join(folder, "done", "book.mp3")),
             "stderr": stderr.getvalue(),
         }
     finally:
         sources.set_cancel_check(None)
         webapp.OUTPUT_FOLDER = original_output
         webapp._merge_via_ffmpeg_concat = original_merge
-        webapp._merge_via_pydub = original_fallback
+        webapp._merge_via_byte_concat = original_fallback
         if original_factory is missing:
             delattr(webapp, "STREAMING_TTS_FACTORY")
         else:
@@ -833,7 +834,8 @@ def test_run_pipeline_starts_tts_before_source_returns():
     assert result["merged_parts"] == [
         "part1.mp3", "part2.mp3", "part3.mp3"]
     assert result["part_files"] == []
-    assert result["mp3_exists"]
+    assert result["published"]
+    assert not result["mp3_exists"]
 
 
 def test_source_failure_aborts_streaming_audio_and_removes_parts():
@@ -1193,6 +1195,176 @@ def test_the_read_button_does_not_steal_chapter_ones_label():
     assert None not in numbers, found[:3]
     assert numbers == sorted(numbers), numbers
     assert numbers[0] == 1
+
+
+def _make_pdf(path, pages, toc):
+    import pymupdf
+    doc = pymupdf.open()
+    for n, body in enumerate(pages, 1):
+        page = doc.new_page()
+        page.insert_text((72, 40), "The Running Header")
+        page.insert_text((72, 120), body)
+        page.insert_text((300, 800), str(n))
+    doc.set_toc(toc)
+    doc.save(path)
+
+
+def test_pdf_chapters_come_from_the_toc_without_headers_or_page_numbers():
+    import os
+    import tempfile
+
+    folder = tempfile.mkdtemp(prefix="wba_pdf_")
+    path = os.path.join(folder, "book.pdf")
+    _make_pdf(path, ["Title page", "Chapter One", "The storm broke.",
+                     "Chapter Two", "Morning came."],
+              [[1, "One", 2], [1, "Two", 4]])
+
+    sections = sources.read_book_file(path)
+
+    assert [t for t, _ in sections] == ["Front matter", "One", "Two"]
+    text = " ".join(body for _, body in sections)
+    assert "Running Header" not in text
+    assert not any(w.isdigit() for w in text.split())
+    # The heading gets a stop, so it isn't read into the first sentence.
+    assert "Chapter One.\nThe storm broke." in sections[1][1]
+
+
+def test_scanned_pdf_says_it_needs_ocr():
+    import os
+    import tempfile
+    import pymupdf
+
+    path = os.path.join(tempfile.mkdtemp(prefix="wba_pdf_"), "scan.pdf")
+    doc = pymupdf.open()
+    doc.new_page()
+    doc.save(path)
+    try:
+        sources.read_book_file(path)
+        assert False, "an image-only PDF must not narrate silence"
+    except sources.SourceError as e:
+        assert "OCR" in str(e)
+
+
+def test_docx_reads_paragraphs_and_skips_field_codes():
+    import os
+    import tempfile
+    import zipfile
+
+    path = os.path.join(tempfile.mkdtemp(prefix="wba_docx_"), "book.docx")
+    xml = ('<w:document><w:body>'
+           '<w:p><w:r><w:t>Chapter 1</w:t></w:r></w:p>'
+           '<w:p><w:r><w:instrText> PAGEREF _Toc1 \\h </w:instrText></w:r></w:p>'
+           '<w:p><w:r><w:t xml:space="preserve">Rain </w:t></w:r>'
+           '<w:r><w:t>&amp; thunder.</w:t></w:r></w:p>'
+           '</w:body></w:document>')
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("word/document.xml", xml)
+
+    assert sources.read_book_file(path) == [(None, "Chapter 1.\nRain & thunder.")]
+
+
+def test_unknown_file_type_is_refused_by_name():
+    try:
+        sources.read_book_file("book.xyz")
+        assert False
+    except sources.SourceError as e:
+        assert ".xyz" in str(e)
+
+
+def test_pronunciation_fixes_respell_whole_words_only():
+    import app as webapp
+
+    say = webapp.parse_pronunciations("Li = Lee\nLi Wei = Lee Way\nbad line")
+    assert say("Li Wei met Li in Lima.") == "Lee Way met Lee in Lima."
+    assert webapp.parse_pronunciations("")("unchanged") == "unchanged"
+
+
+def test_stop_interrupts_a_chunk_mid_stream_without_retrying():
+    import asyncio
+    import os
+    import tempfile
+    import types
+    import app as webapp
+
+    calls = []
+
+    class FakeCommunicate:
+        def __init__(self, *args, **kwargs):
+            calls.append(1)
+
+        async def stream(self):
+            yield {"type": "audio", "data": b"x"}
+            sources.set_cancel_check(lambda: True)      # Stop pressed mid-chunk
+            yield {"type": "audio", "data": b"y"}
+
+    original = webapp.edge_tts
+    webapp.edge_tts = types.SimpleNamespace(Communicate=FakeCommunicate)
+    path = os.path.join(tempfile.mkdtemp(prefix="wba_stop_"), "part1.mp3")
+    try:
+        asyncio.run(webapp._tts_chunk_to_file("text", path, "voice", "+0%"))
+        assert False, "Stop must interrupt the chunk"
+    except sources.JobCancelled:
+        pass
+    finally:
+        webapp.edge_tts = original
+        sources.set_cancel_check(None)
+    assert calls == [1], "a Stop is not a failure to retry"
+
+
+def test_byte_concat_joins_parts_in_order():
+    import os
+    import tempfile
+    import app as webapp
+
+    folder = tempfile.mkdtemp(prefix="wba_merge_")
+    parts = []
+    for n in range(3):
+        parts.append(os.path.join(folder, f"part{n}.mp3"))
+        with open(parts[-1], "wb") as f:
+            f.write(bytes([n]) * 4)
+    final = os.path.join(folder, "book.mp3")
+    webapp._merge_via_byte_concat(parts, final)
+    with open(final, "rb") as f:
+        assert f.read() == b"\x00" * 4 + b"\x01" * 4 + b"\x02" * 4
+
+
+def test_last_book_stays_downloadable_through_a_failed_job():
+    import os
+
+    def ok_tts(text, path, voice, rate):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def handler(url, max_pages, on_status, on_page, on_chapter=None):
+        chapter = {"page": 1, "url": url, "title": "Chapter 1",
+                   "text": " ".join(["word"] * 10), "chapter_num": 1}
+        on_chapter(chapter)
+        return {"chapters": [chapter], "book_title": "Book"}
+
+    def bad_tts(text, path, voice, rate):
+        raise RuntimeError("tts broke")
+
+    import app as webapp
+    import shutil
+    import tempfile
+    folder = tempfile.mkdtemp(prefix="wba_last_")
+    original = webapp.OUTPUT_FOLDER
+    webapp.OUTPUT_FOLDER = folder
+    try:
+        os.makedirs(os.path.join(folder, "done"))
+        for name, body in (("book.mp3", b"old"), ("book.txt", b"old"),
+                           ("name.txt", b"Old Book")):
+            with open(os.path.join(folder, "done", name), "wb") as f:
+                f.write(body)
+        webapp.clear_output_folder()
+        assert webapp.last_book() == "Old Book"
+    finally:
+        webapp.OUTPUT_FOLDER = original
+        shutil.rmtree(folder, ignore_errors=True)
+
+    # A failed job publishes nothing; a finished one replaces the last book.
+    assert not _run_fake_streaming_pipeline(handler, bad_tts)["published"]
+    assert _run_fake_streaming_pipeline(handler, ok_tts)["published"]
 
 
 if __name__ == "__main__":

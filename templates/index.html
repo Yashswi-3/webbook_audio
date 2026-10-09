@@ -42,7 +42,7 @@
     margin-top: 14px;
   }
   label:first-child { margin-top: 0; }
-  input[type=text], input[type=number], select {
+  input[type=text], input[type=number], select, textarea {
     width: 100%;
     padding: 10px 12px;
     background: #0f1218;
@@ -52,6 +52,7 @@
     /* 16px, not 14: iOS Safari auto-zooms the page on focus below 16px */
     font-size: 16px;
   }
+  textarea { font-family: inherit; resize: vertical; }
   input[type=range] { width: 100%; height: 28px; }
   .row { display: flex; gap: 14px; flex-wrap: wrap; }
   .row > div { flex: 1 1 180px; min-width: 0; }
@@ -129,7 +130,8 @@
   .page-row > span:last-child { flex: none; }
   .page-row.ok { color: var(--text); }
   .page-row.fail { color: var(--err); }
-  .downloads { display: flex; gap: 10px; }
+  .downloads { display: flex; gap: 10px; flex-wrap: wrap; }
+  .downloads .last-book { flex-basis: 100%; font-size: 13px; color: var(--muted); }
   .downloads a {
     flex: 1;
     text-align: center;
@@ -183,7 +185,7 @@
 <body>
 
   <h1>WebBook Audio Reader</h1>
-  <p class="subtitle">Paste any link you're authorized to read — an article chain, a YouTube video, a feed, a GitHub repo — and get one audiobook back.</p>
+  <p class="subtitle">Paste any link you're authorized to read — an article chain, a YouTube video, a feed, a GitHub repo — or upload a book, and get one audiobook back.</p>
 
   <div class="panel">
     <label for="url">Starting URL</label>
@@ -204,11 +206,21 @@
           <option value="{{ v }}">{{ v }}</option>
           {% endfor %}
         </select>
+        <div class="field-hint">Multilingual: best with names from any
+          language, ~30x real time (10-hour book &asymp; 20 min). en-IN / hi-IN:
+          ~10x faster.</div>
       </div>
     </div>
 
     <label for="speed">Reading Speed <span class="speed-value" id="speedValue">1.0x</span></label>
     <input type="range" id="speed" min="0.75" max="1.5" step="0.25" value="1.0">
+
+    <label for="pronunciations">Pronunciation fixes (optional)</label>
+    <textarea id="pronunciations" rows="3" placeholder="Xiaoming = Shyow-ming&#10;Siobhan = Shi-vawn"></textarea>
+    <div class="field-hint">One per line: <code>word = how to say it</code>. The
+      Multilingual voices already say most Hindi, Chinese, Korean and Japanese
+      names right, in English letters or their own script &mdash; use this for
+      the ones they miss. Saved in this browser.</div>
 
     <button id="startBtn">Start</button>
     {% if allow_video %}
@@ -221,10 +233,12 @@
 
   <div class="panel">
     <div class="divider-label">— or —</div>
-    <label for="fileInput">Upload a .txt file to convert to audio</label>
-    <input type="file" id="fileInput" accept=".txt,text/plain">
-    <div class="field-hint">Already have the text? Skip the crawl and go straight to audio. Max {{ max_upload_size_mb }} MB.</div>
-    <button id="uploadBtn">Convert Uploaded File</button>
+    <label for="fileInput">Upload a book to convert to audio</label>
+    <input type="file" id="fileInput" accept="{{ book_extensions }}">
+    <div class="field-hint">PDF, EPUB, MOBI/AZW3, FB2, DOCX, ODT, TXT, Markdown,
+      HTML (.doc and .rtf need LibreOffice on the server). Chapters come from the
+      book's own table of contents. Max {{ max_upload_size_mb }} MB.</div>
+    <button id="uploadBtn">Convert Uploaded Book</button>
   </div>
 
   <div class="panel">
@@ -237,11 +251,13 @@
     <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
     <div class="progress-percent" id="progressPercent">0%</div>
     <div class="status-line" id="pageCount" style="color: var(--muted);"></div>
+    <a href="/download/job_txt" id="downloadJobTxt" class="status-line" style="display:none; color: var(--accent);">Download this job's text so far</a>
 
     <div id="pageLog"></div>
   </div>
 
   <div class="panel downloads">
+    <div class="last-book" id="lastBook">No finished audiobook yet.</div>
     <a href="/download/txt" id="downloadTxt" class="disabled">Download TXT</a>
     <a href="/download/mp3" id="downloadMp3" class="disabled">Download MP3</a>
     {% if allow_video %}
@@ -267,6 +283,16 @@ const downloadMp3 = document.getElementById('downloadMp3');
 const downloadVideo = document.getElementById('downloadVideo');   // null if disabled
 const videoBtn = document.getElementById('videoBtn');             // null if disabled
 const stopBtn = document.getElementById('stopBtn');
+const lastBook = document.getElementById('lastBook');
+const downloadJobTxt = document.getElementById('downloadJobTxt');
+const voiceSelect = document.getElementById('voice');
+const pronunciations = document.getElementById('pronunciations');
+
+// Remember the voice and the name fixes across visits.
+pronunciations.value = localStorage.getItem('pronunciations') || '';
+pronunciations.addEventListener('input', () => localStorage.setItem('pronunciations', pronunciations.value));
+if (localStorage.getItem('voice')) voiceSelect.value = localStorage.getItem('voice');
+voiceSelect.addEventListener('change', () => localStorage.setItem('voice', voiceSelect.value));
 
 let pollTimer = null;
 
@@ -338,8 +364,7 @@ function beginJobUI() {
   stopBtn.style.display = '';
   stopBtn.disabled = false;
   pageLog.innerHTML = '';
-  downloadTxt.classList.add('disabled');
-  downloadMp3.classList.add('disabled');
+  downloadJobTxt.style.display = 'none';
   if (downloadVideo) downloadVideo.classList.add('disabled');
   progressFill.style.width = '0%';
   progressFill.className = 'progress-fill';
@@ -369,8 +394,9 @@ startBtn.addEventListener('click', async () => {
   const payload = {
     url: url,
     max_pages: maxPages,
-    voice: document.getElementById('voice').value,
+    voice: voiceSelect.value,
     speed: speedSlider.value,
+    pronunciations: pronunciations.value,
   };
 
   beginJobUI();
@@ -393,16 +419,13 @@ startBtn.addEventListener('click', async () => {
 
 uploadBtn.addEventListener('click', async () => {
   const file = fileInput.files[0];
-  if (!file) { alert('Please choose a .txt file first.'); return; }
-  if (!file.name.toLowerCase().endsWith('.txt')) {
-    alert('Only .txt files are supported.');
-    return;
-  }
+  if (!file) { alert('Please choose a book file first.'); return; }
 
   const formData = new FormData();
   formData.append('file', file);
-  formData.append('voice', document.getElementById('voice').value);
+  formData.append('voice', voiceSelect.value);
   formData.append('speed', speedSlider.value);
+  formData.append('pronunciations', pronunciations.value);
 
   beginJobUI();
 
@@ -444,8 +467,8 @@ function applyProgress(s) {
     pageLog.appendChild(row);
   });
 
-  if (s.txt_ready) downloadTxt.classList.remove('disabled');
-  if (s.mp3_ready) downloadMp3.classList.remove('disabled');
+  applyDownloads(s);
+  downloadJobTxt.style.display = (s.txt_ready && s.status !== 'done') ? '' : 'none';
   if (s.video_ready && downloadVideo) downloadVideo.classList.remove('disabled');
 
   if (s.running) {
@@ -463,6 +486,15 @@ function applyProgress(s) {
     stopBtn.style.display = 'none';
     stopBtn.disabled = false;
   }
+}
+
+// The last finished book stays downloadable until the next one finishes -
+// through new jobs, reloads and server restarts (it lives on disk).
+function applyDownloads(s) {
+  lastBook.textContent = s.last_book ? 'Latest audiobook: ' + s.last_book
+                                     : 'No finished audiobook yet.';
+  downloadTxt.classList.toggle('disabled', !s.last_book);
+  downloadMp3.classList.toggle('disabled', !s.last_book);
 }
 
 async function poll() {
@@ -486,6 +518,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   stopBtn.style.display = 'none';
   try {
     const s = await (await fetch('/progress')).json();
+    applyDownloads(s);
     if (s.status && s.status !== 'idle') {
       applyProgress(s);
       if (s.running && !pollTimer) beginPolling();
