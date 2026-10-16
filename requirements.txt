@@ -3,7 +3,7 @@ gunicorn
 requests
 beautifulsoup4
 trafilatura
-edge-tts
+edge-tts>=7.3.1   # 7.2.x gets 403 from Microsoft since 2026-10-13 (Sec-MS-GEC-Version 1- -> 2-)
 pymupdf
 feedparser
 yt-dlp
