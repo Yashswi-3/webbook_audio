@@ -2221,7 +2221,7 @@ def fetch_crawl(url, max_pages, on_status, on_page, on_chapter=None):
             if last_num:
                 forward = [(l, u) for l, u in remaining
                            if (extract_chapter_number(l, u) or 0) > last_num]
-                if not forward or (extract_chapter_number(*forward[0][::-1])
+                if not forward or (extract_chapter_number(*forward[0])
                                    or 0) > last_num + 1:
                     # Either nothing follows, or the only thing that follows
                     # skips a stretch of the book. Say so rather than narrate

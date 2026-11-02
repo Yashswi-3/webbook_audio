@@ -344,6 +344,29 @@ def test_extract_chapter_number_tries_title_then_url_then_bare_segment():
         "", "https://www.webnovel.com/book/x/97088154485448446") is None
 
 
+def test_index_continues_from_a_mid_book_reader_page():
+    # webnovel, reader only: page "Chapter 25 Chapter 57", catalog entry
+    # "_26_ Chapter 58". Reading the entry with label and URL swapped took 58
+    # for its number, called it a jump past 26, and stopped at one chapter.
+    book = "https://www.webnovel.com/book/b_35758439508731305/"
+    listing = [(f"_{n}_ **Chapter {n + 32}: x**", f"{book}chapter-{n + 32}-x_{n}")
+               for n in range(1, 41)]
+    saved = (sources.fetch_with_retry, sources.jina_read,
+             sources.discover_chapter_list, sources.read_chapter_urls)
+    read = []
+    sources.fetch_with_retry = lambda url: (None, "403")
+    sources.jina_read = lambda url, with_links=False: (
+        "B - Chapter 25 Chapter 57: x", "word " * 300, "")
+    sources.discover_chapter_list = lambda url, on_status: listing
+    sources.read_chapter_urls = lambda urls, *a, **k: read.extend(urls) or []
+    try:
+        sources.fetch_crawl(listing[24][1], 3, lambda m: None, lambda p: None)
+    finally:
+        (sources.fetch_with_retry, sources.jina_read,
+         sources.discover_chapter_list, sources.read_chapter_urls) = saved
+    assert read and read[0] == listing[25], read[:1]
+
+
 # ----------------------------------------------------------------------------
 # Bug 2 - chapter-index fallback never fired on slug-heavy sites, and mixed
 # up novels on id-only sites
