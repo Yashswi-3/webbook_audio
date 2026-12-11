@@ -10,3 +10,4 @@ yt-dlp
 # playwright: omitted on purpose - the Dockerfile doesn't install Chromium.
 # On a Chromium-less deploy, JS-rendered pages are handled by the Jina Reader
 # rescue in sources.py instead. Install locally if you want local rendering.
+agent-reach @ https://github.com/Panniantong/Agent-Reach/archive/8d9ecc1.zip   # fallback reader when Jina fails

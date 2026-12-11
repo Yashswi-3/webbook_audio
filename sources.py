@@ -630,6 +630,25 @@ def looks_like_challenge_text(text):
     return any(sign in lowered for sign in _CHALLENGE_SIGNS)
 
 
+def agent_reach_read(url, timeout=90):
+    """(title, text) from the Agent Reach CLI (Jina, then Exa), or None.
+    https://github.com/Panniantong/Agent-Reach - optional; absent CLI = None."""
+    import json, shutil, subprocess
+    exe = shutil.which("agent-reach")
+    if not exe:
+        return None
+    try:
+        out = subprocess.run([exe, "read", url], capture_output=True,
+                             text=True, timeout=timeout).stdout
+        item = json.loads(out)["items"][0]
+    except Exception:
+        return None
+    text = (item.get("text") or "").strip()
+    if len(text.split()) < MIN_ARTICLE_WORDS:
+        return None
+    return item.get("title") or "", text
+
+
 def jina_read(url, with_links=False):
     """
     Read any page through Jina Reader and return (title, markdown).
@@ -2010,12 +2029,22 @@ def fetch_crawl(url, max_pages, on_status, on_page, on_chapter=None):
             # before giving up on the page.
             on_status(f"Page {page_num} refused the direct fetch, "
                       "trying the reader...")
+            jina_err = None
             try:
                 # with_links=True: without it the markdown carries no links at
                 # all, so find_next_link_markdown could never match anything -
                 # every reader-only crawl silently stopped after one page.
                 j_title, j_text, j_md = jina_read(current_url, with_links=True)
-            except SourceError as jina_err:
+            except SourceError as e:
+                jina_err = e
+                on_status(f"Page {page_num}: reader failed, trying Agent Reach...")
+                ar = agent_reach_read(current_url)
+                if ar:
+                    # Text only, no links: the crawl stops after this page
+                    # unless the next URL can be guessed.
+                    j_title, j_text, j_md = ar[0], ar[1], ""
+                    jina_err = None
+            if jina_err is not None:
                 on_page({"page": page_num, "url": current_url, "title": None,
                          "words": 0, "ok": False, "note": f"Failed: {err}"})
                 raise SourceError(
