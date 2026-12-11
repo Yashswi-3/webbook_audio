@@ -1894,6 +1894,35 @@ def _read_one_chapter(chapter_url):
     return title, clean_text(raw)
 
 
+CHAPTER_RETRIES = 6
+CHAPTER_RETRY_WAIT = 15          # seconds, grows with each attempt
+
+
+def _retry_chapter(chapter_url, n, on_status):
+    """(title, text, last_error). text is "" if every attempt failed."""
+    last_error = "no readable text"
+    for attempt in range(1, CHAPTER_RETRIES + 1):
+        check_cancelled()
+        wait = CHAPTER_RETRY_WAIT * attempt
+        on_status(f"Chapter {n} failed; retry {attempt}/{CHAPTER_RETRIES} "
+                  f"in {wait}s...")
+        time.sleep(wait)
+        try:
+            if attempt % 2:
+                got = agent_reach_read(chapter_url)
+                if not got:
+                    raise SourceError("Agent Reach could not read it")
+                title, raw = got
+            else:
+                title, raw = _read_one_chapter(chapter_url)
+            text = clean_text(raw)
+            if text:
+                return title, text, None
+        except SourceError as e:
+            last_error = str(e)
+    return None, "", last_error
+
+
 # How the last batch of chapter reads went, for an honest closing message.
 LAST_READ_STATS = {}
 
@@ -1912,7 +1941,7 @@ def read_chapter_urls(chapter_urls, start_page, max_count, on_status, on_page,
     anonymous limit is about 20 requests a minute.
     """
     chapters = []
-    LAST_READ_STATS.update({"throttled": 0, "failed": 0})
+    LAST_READ_STATS.update({"throttled": 0, "failed": 0, "stopped_at": None})
     wanted = chapter_urls[:max_count]
     total = len(wanted)
     if not total:
@@ -1932,43 +1961,33 @@ def read_chapter_urls(chapter_urls, start_page, max_count, on_status, on_page,
 
             try:
                 title, text = futures[offset].result()
-            except SourceThrottled:
-                # A rate limit is not an unreadable chapter. Counting it as
-                # one left a hole in the book and a closing message blaming
-                # missing links, which sent the search for a cause into the
-                # wrong half of the code. Wait out the window and ask once
-                # more, on this thread, so nothing else is in flight.
-                on_status(f"Rate limited on chapter {offset + 1}; "
-                          f"waiting {int(THROTTLE_COOLDOWN)}s...")
-                time.sleep(THROTTLE_COOLDOWN)
-                try:
-                    title, text = _read_one_chapter(chapter_url)
-                except SourceError as retry_error:
-                    LAST_READ_STATS["throttled"] += 1
+            except SourceError:          # SourceThrottled included
+                title, text = None, ""
+
+            if not text:
+                # Never skip: a book with holes is no use to a listener.
+                # Retry with waits, alternating Agent Reach (Jina, then Exa)
+                # and the normal reader; stop the book here if all fail.
+                title, text, last_error = _retry_chapter(
+                    chapter_url, offset + 1, on_status)
+                if not text:
+                    LAST_READ_STATS["failed"] += 1
+                    LAST_READ_STATS["stopped_at"] = page_num
                     on_page({"page": page_num, "url": chapter_url,
                              "title": label, "words": 0, "ok": False,
-                             "note": f"Rate limited: {retry_error}"})
-                    continue
-            except SourceError as e:
-                LAST_READ_STATS["failed"] += 1
-                on_page({"page": page_num, "url": chapter_url, "title": label,
-                         "words": 0, "ok": False, "note": f"Failed: {e}"})
-                continue
+                             "note": f"Failed after {CHAPTER_RETRIES} retries, "
+                                     f"stopping here: {last_error}"})
+                    break
 
-            if text:
-                _add_chapter(chapters, {
-                    "page": page_num, "url": chapter_url,
-                    "title": title or label, "text": text,
-                    "chapter_num": extract_chapter_number(label or title,
-                                                          chapter_url),
-                }, on_chapter)
-                on_page({"page": page_num, "url": chapter_url,
-                         "title": title or label, "words": len(text.split()),
-                         "ok": True, "note": "Complete"})
-            else:
-                on_page({"page": page_num, "url": chapter_url, "title": label,
-                         "words": 0, "ok": False,
-                         "note": "Empty chapter, skipped"})
+            _add_chapter(chapters, {
+                "page": page_num, "url": chapter_url,
+                "title": title or label, "text": text,
+                "chapter_num": extract_chapter_number(label or title,
+                                                      chapter_url),
+            }, on_chapter)
+            on_page({"page": page_num, "url": chapter_url,
+                     "title": title or label, "words": len(text.split()),
+                     "ok": True, "note": "Complete"})
     finally:
         # cancel_futures so pressing Stop doesn't sit through the whole queue;
         # wait=False so it doesn't sit through the in-flight fetches either.
@@ -2350,6 +2369,13 @@ def fetch_crawl(url, max_pages, on_status, on_page, on_chapter=None):
                 "{belonged_to_this_work} belonged to this book, kept "
                 "{chosen}.".format(**{"chosen": 0, **LAST_FILTER_STATS})
             )
+
+    if LAST_READ_STATS.get("stopped_at"):
+        stop_note = (f"Stopped at chapter {LAST_READ_STATS['stopped_at']}: it "
+                     f"failed {CHAPTER_RETRIES} retries, so the book ends at the "
+                     "last chapter read instead of skipping ahead. Start again "
+                     "from that chapter's link later.")
+        warning = f"{warning} {stop_note}" if warning else stop_note
 
     # A hole in the numbering means a chapter was skipped mid-book. Say which
     # ones rather than shipping an mp3 that jumps from 1 to 3.
