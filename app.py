@@ -22,6 +22,7 @@ Then open http://127.0.0.1:5000
 """
 
 import asyncio
+from html import escape as html_escape
 import contextlib
 import glob
 import os
@@ -662,18 +663,21 @@ def run_video_job(url):
         sources.set_cancel_check(None)
 
 
-def run_pipeline_from_file(path, source_name, voice, rate, say=None):
-    """Uploaded book file — skips fetching entirely, same narration tail."""
+def run_pipeline_from_file(path, source_name, voice, rate, say=None,
+                           sections=None):
+    """Uploaded book file (or bookmarklet-collected sections) — skips
+    fetching entirely, same narration tail."""
     audio_builder = None
     try:
         update_state(source="upload", message=f"Reading {source_name}...")
-        try:
-            sections = sources.read_book_file(path)
-        finally:
+        if sections is None:
             try:
-                os.remove(path)     # up to MAX_UPLOAD_SIZE_MB; text is in memory now
-            except OSError:
-                pass
+                sections = sources.read_book_file(path)
+            finally:
+                try:
+                    os.remove(path)  # up to MAX_UPLOAD_SIZE_MB; text is in memory now
+                except OSError:
+                    pass
         update_state(max_pages=len(sections))
 
         def audio_progress(done, total):
@@ -859,6 +863,54 @@ def start_from_file():
                      args=(path, filename, voice, rate, say),
                      daemon=True).start()
 
+    return jsonify({"ok": True})
+
+
+# Bookmarklet: the user's own browser posts the page it is showing, so sites
+# that refuse server fetches still work. Nothing here fetches anything.
+collected = []          # [(title, text)], in memory; lost on restart
+
+
+@app.route("/collect", methods=["POST"])
+def collect():
+    html = request.form.get("html") or ""
+    url = request.form.get("url") or "page"
+    title, text = sources.extract_article(html, url, allow_jina=False)
+    if not text.strip():
+        msg = "No readable text found on that page."
+    else:
+        collected.append((title or url, text))
+        msg = f"Added chapter {len(collected)}: {title or url}"
+    return (f"<meta name=viewport content='width=device-width'>"
+            f"<body style='font:18px sans-serif;padding:20px'>"
+            f"<p>{html_escape(msg)}</p><p>You can close this tab.</p>"
+            f"<script>setTimeout(()=>window.close(),1500)</script>")
+
+
+@app.route("/collected", methods=["GET", "DELETE"])
+def collected_list():
+    if request.method == "DELETE":
+        collected.clear()
+    return jsonify({"titles": [t for t, _ in collected]})
+
+
+@app.route("/start_collected", methods=["POST"])
+def start_collected():
+    if job_state["running"]:
+        return jsonify({"ok": False, "error": "A job is already running."}), 409
+    if not collected:
+        return jsonify({"ok": False, "error": "No pages collected yet."}), 400
+    data = request.get_json(force=True, silent=True) or {}
+    voice = data.get("voice") or VOICE_DEFAULT
+    rate = parse_rate(data.get("speed", 1.0))
+    say = parse_pronunciations(data.get("pronunciations"))
+    sections = list(collected)
+    collected.clear()
+    clear_output_folder()
+    reset_job_state(max_pages=len(sections), source="upload")
+    threading.Thread(target=run_pipeline_from_file,
+                     args=(None, "Collected pages", voice, rate, say, sections),
+                     daemon=True).start()
     return jsonify({"ok": True})
 
 

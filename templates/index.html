@@ -242,6 +242,19 @@
   </div>
 
   <div class="panel">
+    <div class="divider-label">— or —</div>
+    <label>Collect pages from your own browser</label>
+    <div class="field-hint">For sites that block this server (403 / anti-bot).
+      Bookmark this link (long-press → copy link, then save it as a bookmark),
+      open each chapter in your browser, and tap the bookmark once per chapter.
+      Pages are kept until you convert them or the server restarts.</div>
+    <p><a id="bookmarklet" href="#">📖 Send page to WebBook</a></p>
+    <div class="field-hint" id="collectedInfo">0 pages collected.</div>
+    <button id="collectBtn">Convert Collected Pages</button>
+    <button id="clearCollectedBtn" style="background:#555;">Clear</button>
+  </div>
+
+  <div class="panel">
     <div class="status-line">
       Status: <span class="status-badge" id="statusBadge">idle</span>
     </div>
@@ -414,6 +427,30 @@ startBtn.addEventListener('click', async () => {
     return;
   }
 
+  beginPolling();
+});
+
+document.getElementById('bookmarklet').href = "javascript:(()=>{const f=document.createElement('form');f.method='POST';f.action='" + location.origin + "/collect';f.target='_blank';for(const [k,v] of [['html',document.documentElement.outerHTML],['url',location.href]]){const t=document.createElement('textarea');t.name=k;t.value=v;f.appendChild(t)}f.style.display='none';document.body.appendChild(f);f.submit();f.remove()})()";
+
+async function refreshCollected(method) {
+  const r = await fetch('/collected', {method: method || 'GET'});
+  const d = await r.json();
+  document.getElementById('collectedInfo').textContent =
+    d.titles.length + ' pages collected' + (d.titles.length ? ': ' + d.titles.join(' | ') : '.');
+}
+refreshCollected();
+window.addEventListener('focus', () => refreshCollected());
+document.getElementById('clearCollectedBtn').addEventListener('click', () => refreshCollected('DELETE'));
+document.getElementById('collectBtn').addEventListener('click', async () => {
+  beginJobUI();
+  const res = await fetch('/start_collected', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({voice: voiceSelect.value, speed: speedSlider.value,
+                          pronunciations: pronunciations.value}),
+  });
+  const data = await res.json();
+  if (!data.ok) { alert(data.error || 'Failed to start.'); endJobUIOnFailure(); return; }
+  refreshCollected();
   beginPolling();
 });
 
