@@ -710,6 +710,11 @@ def jina_read(url, with_links=False):
                     break
                 time.sleep(_retry_delay(attempt, resp.headers.get("Retry-After")))
                 continue
+            if resp.status_code == 402 and headers.pop("Authorization", None):
+                # The key's token balance is used up. Jina still serves
+                # callers without a key, just at a lower rate.
+                last_error = "API key is out of credit (HTTP 402)"
+                continue
             resp.raise_for_status()
             body = resp.raw.read(JINA_MAX_BYTES + 1, decode_content=True)
             break

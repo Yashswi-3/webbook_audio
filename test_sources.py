@@ -1076,6 +1076,33 @@ def test_a_long_bot_check_page_stops_both_readers():
          shutil.which, subprocess.run) = saved
 
 
+def test_a_spent_jina_key_falls_back_to_reading_without_one():
+    from types import SimpleNamespace
+
+    sent = []
+
+    def fake_get(url, headers, **k):
+        sent.append("Authorization" in headers)
+        page = ("Title: Ch 1\n\nMarkdown Content:\n" + "word " * 200).encode()
+        return SimpleNamespace(
+            status_code=402 if sent[-1] else 200, headers={},
+            raise_for_status=lambda: None,
+            raw=SimpleNamespace(read=lambda *a, **k: page))
+
+    saved = (sources.requests.get, sources.normalize_public_url,
+             sources.JINA_API_KEY)
+    sources.requests.get = fake_get
+    sources.normalize_public_url = lambda u: u
+    sources.JINA_API_KEY = "spent"
+    try:
+        title, _text, _md = sources.jina_read("https://example.com/1")
+    finally:
+        (sources.requests.get, sources.normalize_public_url,
+         sources.JINA_API_KEY) = saved
+    assert title == "Ch 1"
+    assert sent == [True, False], sent
+
+
 def test_collect_takes_a_big_page_and_refuses_a_bot_check():
     import app as webapp
 
