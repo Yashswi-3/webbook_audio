@@ -1034,6 +1034,69 @@ def test_a_bot_check_page_is_never_narrated_as_a_chapter():
     assert not sources.looks_like_challenge_text("")
 
 
+# What r.jina.ai really returned for m.webnovel.com on 2026-12-23, padded to
+# its real length: 186 words, over MIN_ARTICLE_WORDS, so it was narrated.
+_CLOUDFLARE_BODY = (
+    "## Performing security verification\n\nThis website uses a security "
+    "service to protect against malicious bots. This page is displayed while "
+    "the website verifies you are not a bot.\n\n"
+    + "Check your network settings and disable your browser extensions. " * 16)
+
+
+def test_a_long_bot_check_page_stops_both_readers():
+    import json
+    import shutil
+    import subprocess
+    from types import SimpleNamespace
+
+    assert len(_CLOUDFLARE_BODY.split()) > sources.MIN_ARTICLE_WORDS
+    page = ("Title: Just a moment...\n\nURL Source: https://example.com/1\n\n"
+            "Warning: Target URL returned error 403: Forbidden\n\n"
+            "Markdown Content:\n" + _CLOUDFLARE_BODY).encode()
+    resp = SimpleNamespace(status_code=200, headers={},
+                           raise_for_status=lambda: None,
+                           raw=SimpleNamespace(read=lambda *a, **k: page))
+    out = SimpleNamespace(stdout=json.dumps({"items": [
+        {"title": "Just a moment...", "text": _CLOUDFLARE_BODY}]}))
+    saved = (sources.requests.get, sources.normalize_public_url,
+             shutil.which, subprocess.run)
+    sources.requests.get = lambda *a, **k: resp
+    sources.normalize_public_url = lambda u: u
+    shutil.which = lambda name: name
+    subprocess.run = lambda *a, **k: out
+    try:
+        try:
+            sources.jina_read("https://example.com/1")
+            raise AssertionError("bot check was read as a chapter")
+        except sources.SourceBlocked:
+            pass
+        assert sources.agent_reach_read("https://example.com/1") is None
+    finally:
+        (sources.requests.get, sources.normalize_public_url,
+         shutil.which, subprocess.run) = saved
+
+
+def test_collect_takes_a_big_page_and_refuses_a_bot_check():
+    import app as webapp
+
+    client = webapp.app.test_client()
+    webapp.collected.clear()
+    try:
+        client.post("/collect", data={
+            "url": "https://example.com/1",
+            "html": f"<title>Just a moment...</title><p>{_CLOUDFLARE_BODY}</p>"})
+        assert webapp.collected == []
+        prose = " ".join(f"word{i}" for i in range(300))
+        r = client.post("/collect", data={
+            "url": "https://example.com/1",
+            "html": f"<title>Ch 1</title><script>{'x' * 900_000}</script>"
+                    f"<article><p>{prose}</p></article>"})
+        assert r.status_code == 200, r.status_code
+        assert len(webapp.collected) == 1
+    finally:
+        webapp.collected.clear()
+
+
 def test_a_host_that_refused_once_is_not_asked_again_this_job():
     attempts = []
 

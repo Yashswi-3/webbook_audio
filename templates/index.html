@@ -245,10 +245,13 @@
     <div class="divider-label">— or —</div>
     <label>Collect pages from your own browser</label>
     <div class="field-hint">For sites that block this server (403 / anti-bot).
-      Bookmark this link (long-press → copy link, then save it as a bookmark),
-      open each chapter in your browser, and tap the bookmark once per chapter.
+      One-time setup: tap Copy, bookmark any page, then edit that bookmark: name it
+      <b>webbook</b> and paste into its URL. For each chapter: open it, then run the
+      bookmark (Chrome on Android: type <b>webbook</b> in the address bar and tap the
+      bookmark suggestion). Then come back here and convert.
       Pages are kept until you convert them or the server restarts.</div>
-    <p><a id="bookmarklet" href="#">📖 Send page to WebBook</a></p>
+    <p><a id="bookmarklet" href="#" style="color:var(--accent, #5b8cff);">📖 Send page to WebBook</a></p>
+    <button id="copyBookmarkletBtn">Copy Bookmark Code</button>
     <div class="field-hint" id="collectedInfo">0 pages collected.</div>
     <button id="collectBtn">Convert Collected Pages</button>
     <button id="clearCollectedBtn" style="background:#555;">Clear</button>
@@ -431,6 +434,12 @@ startBtn.addEventListener('click', async () => {
 });
 
 document.getElementById('bookmarklet').href = "javascript:(()=>{const f=document.createElement('form');f.method='POST';f.action='" + location.origin + "/collect';f.target='_blank';for(const [k,v] of [['html',document.documentElement.outerHTML],['url',location.href]]){const t=document.createElement('textarea');t.name=k;t.value=v;f.appendChild(t)}f.style.display='none';document.body.appendChild(f);f.submit();f.remove()})()";
+
+document.getElementById('copyBookmarkletBtn').addEventListener('click', async e => {
+  const code = document.getElementById('bookmarklet').href;
+  try { await navigator.clipboard.writeText(code); e.target.textContent = 'Copied ✓'; }
+  catch { prompt('Copy this:', code); }
+});
 
 async function refreshCollected(method) {
   const r = await fetch('/collected', {method: method || 'GET'});

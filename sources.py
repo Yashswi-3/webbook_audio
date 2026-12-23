@@ -147,6 +147,10 @@ class SourceError(Exception):
     """Anything that should stop the job and be shown to the user verbatim."""
 
 
+class SourceBlocked(SourceError):
+    """The site answered with a bot check instead of the page."""
+
+
 class SourceThrottled(SourceError):
     """
     A source refused *for now* — a rate limit, not an absence of content.
@@ -616,7 +620,21 @@ _CHALLENGE_SIGNS = (
 )
 
 
-def looks_like_challenge_text(text):
+# Cloudflare's current page runs to 186 words of troubleshooting advice, which
+# cleared the length gate below and was narrated as chapter one. These are
+# specific enough to trust on a longer page: the exact <title>, or its heading.
+_CHALLENGE_TITLES = ("just a moment...", "attention required! | cloudflare")
+_CHALLENGE_HEADING = "performing security verification"
+_CHALLENGE_MAX_WORDS = 400
+
+BLOCKED_SITE_HELP = (
+    "This site blocks automated readers, so the app cannot open it by link. "
+    "Use 'Collect pages from your own browser' above: open the chapter "
+    "yourself and tap the WebBook bookmark."
+)
+
+
+def looks_like_challenge_text(text, title=""):
     """
     True when short text looks like a bot-check page rather than prose.
 
@@ -624,9 +642,16 @@ def looks_like_challenge_text(text):
     "just a moment", and flagging a 3,000-word chapter as a challenge would
     throw away a page that was read perfectly well.
     """
-    if not text or len(text.split()) >= MIN_ARTICLE_WORDS:
+    if not text:
         return False
+    words = len(text.split())
     lowered = text[:4096].casefold()
+    if words < _CHALLENGE_MAX_WORDS and (
+            (title or "").strip().casefold() in _CHALLENGE_TITLES
+            or _CHALLENGE_HEADING in lowered):
+        return True
+    if words >= MIN_ARTICLE_WORDS:
+        return False
     return any(sign in lowered for sign in _CHALLENGE_SIGNS)
 
 
@@ -644,9 +669,11 @@ def agent_reach_read(url, timeout=90):
     except Exception:
         return None
     text = (item.get("text") or "").strip()
-    if len(text.split()) < MIN_ARTICLE_WORDS:
+    title = item.get("title") or ""
+    if (len(text.split()) < MIN_ARTICLE_WORDS
+            or looks_like_challenge_text(text, title)):
         return None
-    return item.get("title") or "", text
+    return title, text
 
 
 def jina_read(url, with_links=False):
@@ -708,10 +735,7 @@ def jina_read(url, with_links=False):
 
     text = body.decode("utf-8", errors="replace")
     if _is_jina_antibot(text):
-        raise SourceError(
-            "Jina Reader hit an anti-bot verification page instead of the "
-            "article. This tool does not attempt to work around those."
-        )
+        raise SourceBlocked(BLOCKED_SITE_HELP)
 
     title = ""
     m = re.search(r"^Title:\s*(.+)$", text[:2048], re.MULTILINE)
@@ -720,13 +744,10 @@ def jina_read(url, with_links=False):
 
     stripped = _JINA_HEADER_RE.sub("", text, count=1)
     prose = markdown_to_speech_text(stripped)
-    if looks_like_challenge_text(prose):
+    if looks_like_challenge_text(prose, title):
         # The reader answered 200 but what it read was the target's bot check.
         # Narrating that as a chapter is the worst outcome available.
-        raise SourceError(
-            "The reader reached that page but got the site's bot-check screen "
-            "instead of the text. This tool does not work around those."
-        )
+        raise SourceBlocked(BLOCKED_SITE_HELP)
 
     # Raw markdown comes back too: it still has the page's links in it, which
     # is the only way to keep following a chapter chain when the direct fetch
@@ -2066,6 +2087,8 @@ def fetch_crawl(url, max_pages, on_status, on_page, on_chapter=None):
             if jina_err is not None:
                 on_page({"page": page_num, "url": current_url, "title": None,
                          "words": 0, "ok": False, "note": f"Failed: {err}"})
+                if isinstance(jina_err, SourceBlocked):
+                    raise jina_err
                 raise SourceError(
                     f"Page {page_num} could not be read. Direct fetch: {err}. "
                     f"Reader: {jina_err}"

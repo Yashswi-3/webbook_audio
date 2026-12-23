@@ -90,6 +90,8 @@ os.makedirs(OUTPUT_FOLDER, exist_ok=True)
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_SIZE_MB * 1024 * 1024
+# /collect posts a whole page as a form field; Flask's default cap is 500 KB.
+app.config["MAX_FORM_MEMORY_SIZE"] = 20 * 1024 * 1024
 
 # ----------------------------------------------------------------------------
 # Global job state
@@ -878,6 +880,9 @@ def collect():
     title, text = sources.extract_article(html, url, allow_jina=False)
     if not text.strip():
         msg = "No readable text found on that page."
+    elif sources.looks_like_challenge_text(text, title):
+        msg = ("That is the site's security check, not the chapter. Wait for "
+               "the chapter to open, then tap the bookmark again.")
     else:
         collected.append((title or url, text))
         msg = f"Added chapter {len(collected)}: {title or url}"
