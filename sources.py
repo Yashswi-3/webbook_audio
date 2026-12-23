@@ -2053,6 +2053,7 @@ def fetch_crawl(url, max_pages, on_status, on_page, on_chapter=None):
     next_is_guess = False       # the upcoming current_url came from a numeric guess
     prev_title = None           # to detect a guessed page that repeats the last one
     ran_past_last_chapter = False   # a guess landed past the end of the book
+    unreadable = None               # why a page after the first one failed
     first_page_links = []           # page 1's own links, for the index check
 
     while current_url and page_num < max_pages:
@@ -2092,6 +2093,13 @@ def fetch_crawl(url, max_pages, on_status, on_page, on_chapter=None):
             if jina_err is not None:
                 on_page({"page": page_num, "url": current_url, "title": None,
                          "words": 0, "ok": False, "note": f"Failed: {err}"})
+                if chapters:
+                    # Keep what was read: a refusal at chapter 9 must not
+                    # throw away eight good chapters.
+                    unreadable = (f"Stopped after {len(chapters)} of "
+                                  f"{max_pages} requested: the next page could "
+                                  f"not be read. {jina_err}")
+                    break
                 if isinstance(jina_err, SourceBlocked):
                     raise jina_err
                 raise SourceError(
@@ -2325,8 +2333,10 @@ def fetch_crawl(url, max_pages, on_status, on_page, on_chapter=None):
 
     # Silently returning 1 chapter of the 50 that were asked for looks like a
     # bug. Say which limit was hit instead.
-    warning = None
-    if LAST_READ_STATS.get("throttled") and len(chapters) < max_pages:
+    warning = unreadable
+    if unreadable:
+        pass
+    elif LAST_READ_STATS.get("throttled") and len(chapters) < max_pages:
         warning = (
             f"Collected {len(chapters)} of {max_pages}: the reader rate "
             f"limited {LAST_READ_STATS['throttled']} chapter(s), so they were "
@@ -2369,8 +2379,7 @@ def fetch_crawl(url, max_pages, on_status, on_page, on_chapter=None):
             f"Stopped after {len(chapters)} of {max_pages} requested. This "
             "server can't fetch that site directly, so pages came through the "
             "reader, and the reader doesn't expose next-chapter links. "
-            "Running the app locally fetches the site directly and follows "
-            "the whole chain."
+            "Use 'Collect pages from your own browser' for the rest."
         )
     elif index_total is not None and len(chapters) < max_pages:
         # The index list was found and read to the end - this book simply has

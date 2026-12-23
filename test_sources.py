@@ -1103,6 +1103,30 @@ def test_a_spent_jina_key_falls_back_to_reading_without_one():
     assert sent == [True, False], sent
 
 
+def test_a_block_mid_book_keeps_the_chapters_already_read():
+    prose = " ".join(f"word{i}" for i in range(300))
+
+    def fake_jina(url, with_links=False):
+        if url.endswith("/2"):
+            raise sources.SourceBlocked(sources.BLOCKED_SITE_HELP)
+        return "Chapter 1", prose, "[Next](https://example.com/b/2)"
+
+    saved = (sources.jina_read, sources.agent_reach_read,
+             sources.fetch_with_retry, sources.normalize_public_url)
+    sources.jina_read = fake_jina
+    sources.agent_reach_read = lambda *a, **k: None
+    sources.fetch_with_retry = lambda u: (None, "403")
+    sources.normalize_public_url = lambda u: u
+    try:
+        result = sources.fetch_crawl("https://example.com/b/1", 5,
+                                     lambda m: None, lambda p: None)
+    finally:
+        (sources.jina_read, sources.agent_reach_read,
+         sources.fetch_with_retry, sources.normalize_public_url) = saved
+    assert len(result["chapters"]) == 1
+    assert "1 of 5" in result["warning"], result["warning"]
+
+
 def test_collect_takes_a_big_page_and_refuses_a_bot_check():
     import app as webapp
 
